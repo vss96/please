@@ -1017,6 +1017,95 @@ func TestBuildTargetOwnBuildOutput(t *testing.T) {
 	})
 }
 
+func TestBuildTargetOwnBuildOutputMultipleBuildFileNames(t *testing.T) {
+	// With more than one build file name, CheckTargetOwnsBuildOutputs takes a different path that
+	// checks for directory existence first; make sure it gives the same answers.
+	for _, buildFiles := range [][]string{{"BUILD_FILE"}, {"BUILD", "BUILD_FILE"}, {"BUILD_FILE", "BUILD"}} {
+		for output, shouldError := range map[string]bool{
+			"project.file":                          false,
+			"not_there.file":                        false,
+			"missing_dir/output.file":               false,
+			"missing_dir/nested/output.file":        false,
+			"sub_package":                           true,
+			"sub_package/sub_package.file":          true,
+			"sub_package/output.file":               true,
+			"sub_package/missing_dir/output.file":   true,
+			"sub_package/missing_dir/nested/x.file": true,
+		} {
+			t.Run(fmt.Sprintf("%v/%s", buildFiles, output), func(t *testing.T) {
+				state := NewDefaultBuildState()
+				state.Config.Parse.BuildFileName = buildFiles
+				target := makeTarget1("//src/core/test_data/project", "PUBLIC")
+				target.AddOutput(output)
+				target = state.Graph.AddTarget(target)
+				err := target.CheckTargetOwnsBuildOutputs(state)
+				if shouldError {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func TestFindOwningPackageOfPossiblyMissingFile(t *testing.T) {
+	for _, buildFiles := range [][]string{{"BUILD_FILE"}, {"BUILD", "BUILD_FILE"}} {
+		state := NewDefaultBuildState()
+		state.Config.Parse.BuildFileName = buildFiles
+		for _, file := range []string{
+			"src/core/test_data/project/project.file",
+			"src/core/test_data/project/missing/file",
+			"src/core/test_data/project/sub_package/file",
+			"src/core/test_data/project/sub_package/missing/deeper/file",
+			"src/core/test_data/missing/file",
+			"missing/file",
+			"file",
+		} {
+			assert.Equal(t, FindOwningPackage(state, file).PackageName, findOwningPackageOfPossiblyMissingFile(buildFiles, file), "%v %s", buildFiles, file)
+		}
+	}
+}
+
+func TestHasSourceDoesNotModifySources(t *testing.T) {
+	target := makeTarget1("//src/core:target1", "")
+	// Give Sources spare capacity so that an append onto it would write into the backing array.
+	target.Sources = make([]BuildInput, 1, 10)
+	target.Sources[0] = FileLabel{File: "file1.go"}
+	target.AddDatum(FileLabel{File: "data.txt"})
+	backing := target.Sources[:2]
+	backing[1] = FileLabel{File: "sentinel.go"}
+	assert.True(t, target.HasSource("data.txt"))
+	assert.True(t, target.HasSource("file1.go"))
+	assert.False(t, target.HasSource("sentinel.go"))
+	assert.Equal(t, FileLabel{File: "sentinel.go"}, backing[1])
+	assert.Equal(t, 1, len(target.Sources))
+}
+
+func TestHasSourceDirectoryPrefix(t *testing.T) {
+	target := makeTarget1("//src/core:target1", "")
+	target.AddSource(FileLabel{File: "dir"})
+	assert.True(t, target.HasSource("dir"))
+	assert.True(t, target.HasSource("dir/file.go"))
+	assert.False(t, target.HasSource("dirx/file.go"))
+	assert.False(t, target.HasSource("dir2"))
+	assert.False(t, target.HasSource("di"))
+}
+
+func TestOutputsAreSorted(t *testing.T) {
+	target := makeTarget1("//src/core:target1", "")
+	target.AddOutput("c")
+	target.AddOutput("./a")
+	target.AddOutput("b")
+	outs := target.Outputs(nil)
+	assert.Equal(t, []string{"a", "b", "c"}, outs)
+	// Modifying the returned slice must not affect the target.
+	outs[0] = "z"
+	assert.Equal(t, []string{"a", "b", "c"}, target.Outputs(nil))
+	target.AddNamedOutput("named", "aa")
+	assert.Equal(t, []string{"a", "aa", "b", "c"}, target.Outputs(nil))
+}
+
 func TestIsTool(t *testing.T) {
 	target := makeTarget1("//src/core/test_data/project", "PUBLIC")
 
