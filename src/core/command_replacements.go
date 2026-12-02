@@ -194,12 +194,15 @@ func replaceSequencesInternal(state *BuildState, target *BuildTarget, command st
 	return strings.ReplaceAll(cmd, "\\$", "$"), nil
 }
 
+// splitEntryPoint splits a label of the form //pkg:name|entry_point into its label and entry point.
+// Anything after a second "|" is discarded.
 func splitEntryPoint(label string) (string, string) {
-	if strings.Contains(label, "|") {
-		parts := strings.Split(label, "|")
-		return parts[0], parts[1]
+	label, ep, found := strings.Cut(label, "|")
+	if !found {
+		return label, ""
 	}
-	return label, ""
+	ep, _, _ = strings.Cut(ep, "|")
+	return label, ep
 }
 
 // replaceSequence replaces a single escape sequence in a command.
