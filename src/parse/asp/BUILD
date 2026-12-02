@@ -44,5 +44,7 @@ go_benchmark(
     data = ["test_data"],
     deps = [
         ":asp",
+        "//rules",
+        "//src/core",
     ],
 )
