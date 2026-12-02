@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -288,14 +289,16 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 			return fmt.Errorf("Error preparing directories for %s: %s", target.Label, err)
 		}
 
-		// If we fail to hash our outputs, we get a nil hash so we'll attempt to pull the outputs from the cache
-		//
-		// N.B. Important we do not go through state.TargetHasher here since it memoises and
-		//      this calculation might be incorrect.
-		oldOutputHash := outputHashOrNil(target, target.FullOutputs(state.Graph), state.PathHasher, state.PathHasher.NewHash)
 		cacheKey = mustShortTargetHash(state, target)
 
 		if state.Cache != nil && !runRemotely && !state.ShouldRebuild(target) {
+			// The old output hash is only used to tell whether artifacts retrieved from the cache
+			// differ from what was there before, so we only calculate it if we might retrieve them.
+			// If we fail to hash our outputs, we get a nil hash so we'll attempt to pull the outputs from the cache
+			//
+			// N.B. Important we do not go through state.TargetHasher here since it memoises and
+			//      this calculation might be incorrect.
+			oldOutputHash := outputHashOrNil(target, target.FullOutputs(state.Graph), state.PathHasher, state.PathHasher.NewHash)
 			// Note that ordering here is quite sensitive since the post-build function can modify
 			// what we would retrieve from the cache.
 			if target.BuildCouldModifyTarget() {
@@ -333,6 +336,7 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 
 		// Add optional outputs to target metadata
 		metadata.OptionalOutputs = make([]string, 0)
+		// N.B. moveOutputs relies on this being the full set of optional outputs in the tmp dir.
 		for _, output := range fs.Glob(fs.HostFS, state.Config.Parse.BuildFileName, target.TmpDir(), target.OptionalOutputs, nil, true) {
 			log.Debug("Add discovered optional output to metadata %s", output)
 			metadata.OptionalOutputs = append(metadata.OptionalOutputs, output)
@@ -386,11 +390,11 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 	}
 
 	state.LogBuildResult(target, core.TargetBuilding, "Collecting outputs...")
-	outs, outputsChanged, err := moveOutputs(state, target)
+	outs, outputsChanged, outputHashes, err := moveOutputs(state, target, metadata.OptionalOutputs)
 	if err != nil {
 		return fmt.Errorf("error moving outputs for target %s: %w", target.Label, err)
 	}
-	if _, err = calculateAndCheckRuleHash(state, target); err != nil {
+	if _, err = calculateAndCheckRuleHashWithKnownOutputs(state, target, outputHashes); err != nil {
 		return fmt.Errorf("failed to calculate hash: %w", err)
 	}
 	if outputsChanged {
@@ -707,28 +711,37 @@ func copyOutDir(target *core.BuildTarget, from string, to string) ([]string, err
 	return outs, os.Rename(from, to)
 }
 
-func moveOutputs(state *core.BuildState, target *core.BuildTarget) ([]string, bool, error) {
+// moveOutputs moves the outputs of a target from its temporary directory to its output directory.
+// optionalOutputs are the optional outputs discovered in the tmp dir after the build.
+// As well as the outputs and whether they changed, it returns the content hashes of each (non-optional)
+// output in its final location, keyed by full output path, for any outputs whose hash is known to
+// reflect what is now on disk. Callers can use these to avoid re-reading the outputs.
+func moveOutputs(state *core.BuildState, target *core.BuildTarget, optionalOutputs []string) ([]string, bool, map[string][]byte, error) {
 	changed := false
 	tmpDir := target.TmpDir()
 	outDir := target.OutDir()
 	outs := target.Outputs(state.Graph)
 	allOuts := make([]string, len(outs), len(outs)+len(target.OutputDirectories))
+	hashes := make(map[string][]byte, len(outs))
 	for i, output := range outs {
 		allOuts[i] = output
 		tmpOutput := filepath.Join(tmpDir, target.GetTmpOutput(output))
 		realOutput := filepath.Join(outDir, output)
 		if !core.PathExists(tmpOutput) {
-			return nil, true, fmt.Errorf("rule %s failed to create output %s", target.Label, tmpOutput)
+			return nil, true, nil, fmt.Errorf("rule %s failed to create output %s", target.Label, tmpOutput)
 		}
-		outputChanged, err := moveOutput(state, target, tmpOutput, realOutput)
+		outputChanged, hash, err := moveOutput(state, target, tmpOutput, realOutput)
 		if err != nil {
-			return nil, true, fmt.Errorf("failed to move output %s: %w", output, err)
+			return nil, true, nil, fmt.Errorf("failed to move output %s: %w", output, err)
+		}
+		if hash != nil {
+			hashes[realOutput] = hash
 		}
 		changed = changed || outputChanged
 	}
 	for ep, out := range target.EntryPoints {
 		if !fs.PathExists(filepath.Join(target.OutDir(), out)) {
-			return nil, true, fmt.Errorf("failed to produce output %v for entry point %v", out, ep)
+			return nil, true, nil, fmt.Errorf("failed to produce output %v for entry point %v", out, ep)
 		}
 	}
 	if changed {
@@ -737,35 +750,45 @@ func moveOutputs(state *core.BuildState, target *core.BuildTarget) ([]string, bo
 		log.Debug("Outputs for %s are unchanged", target.Label)
 	}
 	// Optional outputs get moved but don't contribute to the hash or for incrementality.
-	// Glob patterns are supported on these.
-	for _, output := range fs.Glob(fs.HostFS, state.Config.Parse.BuildFileName, tmpDir, target.OptionalOutputs, nil, true) {
+	// Glob patterns are supported on these; they were already expanded into optionalOutputs after the build.
+	for _, output := range optionalOutputs {
 		log.Debug("Discovered optional output %s", output)
 		tmpOutput := filepath.Join(tmpDir, output)
 		realOutput := filepath.Join(outDir, output)
-		if _, err := moveOutput(state, target, tmpOutput, realOutput); err != nil {
-			return nil, changed, err
+		if _, _, err := moveOutput(state, target, tmpOutput, realOutput); err != nil {
+			return nil, changed, nil, err
 		}
 		allOuts = append(allOuts, output)
 	}
-	return allOuts, changed, nil
+	return allOuts, changed, hashes, nil
 }
 
-func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, realOutput string) (bool, error) {
-	// hash the file
-	newHash, err := state.PathHasher.Hash(tmpOutput, false, true, false)
+// moveOutput moves a single output into place. It returns whether it changed, and the content hash
+// of the file now at realOutput if that's known to be accurate (otherwise nil).
+func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, realOutput string) (bool, []byte, error) {
+	// Hash the file. We force a recalculation (which also skips reading xattrs) because this file
+	// was just created by the build; any xattr on it may have been copied from some other file
+	// (e.g. by cp on macOS) and not reflect its current contents.
+	newHash, err := state.PathHasher.Hash(tmpOutput, true, true, false)
 	if err != nil {
-		return true, err
+		return true, nil, err
 	}
 	if fs.PathExists(realOutput) {
 		if oldHash, err := state.PathHasher.Hash(realOutput, false, true, false); err != nil {
-			return true, err
+			return true, nil, err
 		} else if bytes.Equal(oldHash, newHash) {
-			// We already have the same file in the current location. Don't bother moving it.
-			log.Debug("Checking %s vs. %s, hashes match", tmpOutput, realOutput)
-			return false, nil
+			// The memoised / xattr hash claims we already have the same file in the current location.
+			// Confirm that from the file itself (it might have been modified since that hash was
+			// recorded) before deciding not to move it.
+			if oldHash, err := state.PathHasher.Hash(realOutput, true, true, false); err != nil {
+				return true, nil, err
+			} else if bytes.Equal(oldHash, newHash) {
+				log.Debug("Checking %s vs. %s, hashes match", tmpOutput, realOutput)
+				return false, oldHash, nil
+			}
 		}
 		if err := fs.RemoveAll(realOutput); err != nil {
-			return true, err
+			return true, nil, err
 		}
 	}
 	state.PathHasher.MoveHash(tmpOutput, realOutput)
@@ -773,21 +796,22 @@ func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, rea
 	dir := filepath.Dir(realOutput)
 	if !core.PathExists(dir) {
 		if err := os.MkdirAll(dir, core.DirPermissions); err != nil {
-			return true, err
+			return true, nil, err
 		}
 	}
 	// If the output file is in plz-out/tmp we can just move it to save time, otherwise we need
 	// to copy so we don't move files from other directories.
 	if strings.HasPrefix(tmpOutput, target.TmpDir()) {
 		if err := os.Rename(tmpOutput, realOutput); err != nil {
-			return true, err
+			return true, nil, err
 		}
-	} else {
-		if err := fs.RecursiveCopy(tmpOutput, realOutput, target.OutMode()); err != nil {
-			return true, err
-		}
+		// The rename moves the exact file we just hashed, so we know the hash at the new location.
+		return true, newHash, nil
 	}
-	return true, nil
+	if err := fs.RecursiveCopy(tmpOutput, realOutput, target.OutMode()); err != nil {
+		return true, nil, err
+	}
+	return true, nil, nil
 }
 
 // RemoveOutputs removes all generated outputs for a rule.
@@ -822,7 +846,22 @@ func checkForStaleOutput(filename string, err error) bool {
 
 // calculateAndCheckRuleHash checks the output hash for a rule.
 func calculateAndCheckRuleHash(state *core.BuildState, target *core.BuildTarget) ([]byte, error) {
-	hash, err := state.TargetHasher.OutputHash(target)
+	return calculateAndCheckRuleHashWithKnownOutputs(state, target, nil)
+}
+
+// calculateAndCheckRuleHashWithKnownOutputs is like calculateAndCheckRuleHash but accepts content hashes
+// of outputs (keyed by full output path) that are known to be accurate, which avoids re-reading them from disk.
+// This must only be used with hashes calculated from the files now on disk in this build (e.g. by moveOutputs);
+// artifacts that came from elsewhere (e.g. the cache) must go through calculateAndCheckRuleHash which
+// recalculates everything.
+func calculateAndCheckRuleHashWithKnownOutputs(state *core.BuildState, target *core.BuildTarget, known map[string][]byte) ([]byte, error) {
+	var hash []byte
+	var err error
+	if th, ok := state.TargetHasher.(*targetHasher); ok && len(known) > 0 {
+		hash, err = th.outputHashWithKnown(target, known)
+	} else {
+		hash, err = state.TargetHasher.OutputHash(target)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -909,6 +948,43 @@ func (h *targetHasher) outputHash(target *core.BuildTarget) ([]byte, error) {
 	return outputHash(target, outs, h.State.PathHasher, h.State.PathHasher.NewHash)
 }
 
+// outputHashWithKnown is like OutputHash, but uses the given known content hashes of outputs
+// (keyed by full output path) instead of reading them from disk again.
+// It produces exactly the same result as outputHash would; if any output's hash isn't known
+// (or the target hashes by timestamp) it falls back to that.
+func (h *targetHasher) outputHashWithKnown(target *core.BuildTarget, known map[string][]byte) ([]byte, error) {
+	h.mutex.RLock()
+	hash, present := h.hashes[target]
+	h.mutex.RUnlock()
+	if present {
+		return hash, nil
+	}
+	outs := target.FullOutputs(h.State.Graph)
+	if target.HashLastModified() || len(outs) == 0 {
+		return h.OutputHash(target)
+	}
+	for _, out := range outs {
+		if _, present := known[out]; !present {
+			return h.OutputHash(target)
+		}
+	}
+	if len(outs) == 1 && fs.FileExists(outs[0]) {
+		hash = known[outs[0]]
+	} else {
+		combined := h.State.PathHasher.NewHash()
+		for _, out := range outs {
+			// N.B. This must mirror outputHash below.
+			combined.Write(known[out])
+			if len(target.Hashes) == 0 {
+				combined.Write([]byte(out))
+			}
+		}
+		hash = combined.Sum(nil)
+	}
+	h.SetHash(target, hash)
+	return hash, nil
+}
+
 // outputHash is a more general form of OutputHash that allows different hashing strategies.
 // For example, one could choose to use sha256 instead of our usual sha1.
 func outputHash(target *core.BuildTarget, outputs []string, hasher *fs.PathHasher, combine func() hash.Hash) ([]byte, error) {
@@ -972,8 +1048,7 @@ func checkRuleHashes(state *core.BuildState, target *core.BuildTarget, hash []by
 // unused types unnecessarily since that could get quite expensive.
 func checkRuleHashesOfType(target *core.BuildTarget, hashes, outputs []string, hashers []*fs.PathHasher, combine bool) ([]string, bool) {
 	validHashes := make([]string, len(hashers))
-
-	for i, hasher := range hashers {
+	calculate := func(i int, hasher *fs.PathHasher) string {
 		var combiner func() hash.Hash
 		if combine {
 			combiner = hasher.NewHash
@@ -981,16 +1056,30 @@ func checkRuleHashesOfType(target *core.BuildTarget, hashes, outputs []string, h
 		bhash, _ := outputHash(target, outputs, hasher, combiner)
 		hashString := hex.EncodeToString(bhash)
 		validHashes[i] = fmt.Sprintf("%s: %s", hasher.AlgoName(), hashString)
-
+		return hashString
+	}
+	// First only calculate hashes with algorithms that one of the expected hashes could be;
+	// there's no point reading all the outputs for an algorithm we aren't going to compare against.
+	calculated := make([]bool, len(hashers))
+	for i, hasher := range hashers {
+		size := hasher.Size() * 2 // 2x because of hex encoding
+		if !slices.ContainsFunc(hashes, func(h string) bool { return len(h) == size }) {
+			continue
+		}
+		hashString := calculate(i, hasher)
+		calculated[i] = true
 		for _, h := range hashes {
-			if len(h) == hasher.Size()*2 { // Check if the hash is of the right algorithm; 2x because of hex encoding
-				if hashString == h {
-					return nil, true
-				}
+			if len(h) == size && hashString == h {
+				return nil, true
 			}
 		}
 	}
-
+	// Nothing matched; calculate the rest so the error message can show the actual hashes of every type.
+	for i, hasher := range hashers {
+		if !calculated[i] {
+			calculate(i, hasher)
+		}
+	}
 	return validHashes, false
 }
 

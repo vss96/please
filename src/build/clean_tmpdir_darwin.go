@@ -42,10 +42,14 @@ func cleanTmpDir(tmpDir string) error {
 	}
 
 	libDir := filepath.Join(tmpDir, "Library")
-	const maxAttempts = 3
+	// The daemons usually settle almost immediately, so start the backoff small and double it each
+	// time; the total wait across all attempts is still bounded at a bit over a second.
+	const maxAttempts = 9
+	backoff := 5 * time.Millisecond
 	for attempt := range maxAttempts {
 		if attempt > 0 {
-			time.Sleep(time.Second)
+			time.Sleep(backoff)
+			backoff *= 2
 		}
 		if info, serr := os.Stat(libDir); serr != nil || !info.IsDir() {
 			// Library/ is not the problem; return the original error.

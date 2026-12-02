@@ -1,10 +1,14 @@
 package fs
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,4 +86,43 @@ func TestHashLastModified(t *testing.T) {
 	b, err := h.Hash("src/fs/test_data/test_subfolder1/a.txt", false, false, true)
 	assert.NoError(t, err)
 	assert.Equal(t, hex.EncodeToString(expected), hex.EncodeToString(b))
+}
+
+func TestHashConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	const numFiles = 200
+	paths := make([]string, numFiles)
+	expected := make([][]byte, numFiles)
+	for i := range paths {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("file%d", i))
+		// Make some of them bigger than a single read buffer.
+		contents := bytes.Repeat([]byte(fmt.Sprintf("contents of %d\n", i)), 1+i*100)
+		require.NoError(t, os.WriteFile(paths[i], contents, 0644))
+		h := sha1.Sum(contents)
+		expected[i] = h[:]
+	}
+	hasher := NewPathHasher("/nonexistent-root", false, sha1.New, "sha1")
+	var wg sync.WaitGroup
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for j := 0; j < numFiles*3; j++ {
+				i := (j*7 + w) % numFiles
+				// Mix of memoised lookups, forced recalculations & hash moves.
+				h, err := hasher.Hash(paths[i], j%5 == 0, false, false)
+				assert.NoError(t, err)
+				assert.Equal(t, expected[i], h)
+				if j%11 == 0 {
+					hasher.CopyHash(paths[i], paths[i]+".copy")
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for i, path := range paths {
+		h, err := hasher.Hash(path, false, false, false)
+		require.NoError(t, err)
+		assert.Equal(t, expected[i], h)
+	}
 }
