@@ -76,7 +76,7 @@ func TestFilegroupBuilderDoesNotSerialiseDistinctPaths(t *testing.T) {
 	ch := make(chan struct{})
 	builder.pending[blocked] = ch
 
-	waiterDone := make(chan bool)
+	waiterDone := make(chan bool, 1)
 	go func() {
 		changed, err := builder.Build(state, target, src, blocked)
 		assert.NoError(t, err)
@@ -118,6 +118,39 @@ func TestFilegroupBuilderDoesNotSerialiseDistinctPaths(t *testing.T) {
 		t.Fatal("waiter never returned")
 	}
 	assert.False(t, fs.PathExists(blocked), "waiter should not have built the file itself")
+}
+
+// TestFilegroupBuilderSerialisesDirectoryOutputs checks that a directory output waits for in-flight file
+// outputs, since another filegroup's output file may live inside the directory being replaced.
+func TestFilegroupBuilderSerialisesDirectoryOutputs(t *testing.T) {
+	state, _ := newState("//fg_tree:all")
+	target := newFilegroupTarget(state, "//fg_tree:fg")
+	builder := newFilegroupBuilder()
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "srcdir")
+	writeTestFile(t, filepath.Join(srcDir, "x.txt"), "contents")
+
+	// Simulate a file output being midway through building.
+	builder.treeLock.RLock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := builder.Build(state, target, srcDir, filepath.Join(dir, "out"))
+		done <- err
+	}()
+	select {
+	case <-done:
+		builder.treeLock.RUnlock()
+		t.Fatal("directory output built while a file output was in progress")
+	case <-time.After(50 * time.Millisecond):
+	}
+	builder.treeLock.RUnlock()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("directory output never built")
+	}
+	assert.True(t, fs.FileExists(filepath.Join(dir, "out", "x.txt")))
 }
 
 func TestFilegroupBuilderSameDestinationBuiltOnce(t *testing.T) {

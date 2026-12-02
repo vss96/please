@@ -40,6 +40,10 @@ type filegroupBuilder struct {
 	built map[string]bool
 	// pending records outputs that are currently being built by another goroutine.
 	pending map[string]chan struct{}
+	// treeLock keeps directory (and symlink) outputs from building concurrently with any other output,
+	// since one filegroup's output directory may contain another's output file. Plain file outputs
+	// share it and so still build in parallel with each other.
+	treeLock sync.RWMutex
 }
 
 func newFilegroupBuilder() *filegroupBuilder {
@@ -106,6 +110,7 @@ func (builder *filegroupBuilder) Build(state *core.BuildState, target *core.Buil
 	if err != nil {
 		return true, fmt.Errorf("Can't build %s: input %s does not exist", target, from)
 	}
+	waited := false
 	for {
 		builder.mutex.Lock()
 		if changed, present := builder.built[to]; present {
@@ -124,6 +129,13 @@ func (builder *filegroupBuilder) Build(state *core.BuildState, target *core.Buil
 		// Someone else is building it; wait for them then check again. If they failed, the file won't be
 		// in builder.built and we will attempt to build it ourselves.
 		<-ch
+		waited = true
+	}
+	if waited {
+		// The source may have changed while we waited for the previous owner.
+		if fromInfo, err = os.Lstat(from); err != nil {
+			return true, fmt.Errorf("Can't build %s: input %s does not exist", target, from)
+		}
 	}
 	// Release waiters in a defer so a panic in build() (recovered by buildTarget) can't strand them.
 	// Only a build that returned without error is recorded; waiters retry otherwise.
@@ -138,6 +150,13 @@ func (builder *filegroupBuilder) Build(state *core.BuildState, target *core.Buil
 		builder.mutex.Unlock()
 		close(ch)
 	}()
+	if fromInfo.IsDir() || fromInfo.Mode()&os.ModeSymlink != 0 {
+		builder.treeLock.Lock()
+		defer builder.treeLock.Unlock()
+	} else {
+		builder.treeLock.RLock()
+		defer builder.treeLock.RUnlock()
+	}
 	changed, err = builder.build(state, target, from, to, fromInfo)
 	succeeded = err == nil
 	return changed, err
