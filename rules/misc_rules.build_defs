@@ -426,6 +426,7 @@ def hash_filegroup(name:str, srcs:list=None, deps:list=None, exported_deps:list=
         test_only=test_only,
         labels=labels,
         requires=requires,
+        _hash_filegroup=True,
     )
 
 

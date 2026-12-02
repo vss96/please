@@ -206,6 +206,10 @@ func ruleHash(state *core.BuildState, target *core.BuildTarget, runtime bool) []
 	hashBool(h, target.Stamp)
 	hashBool(h, target.IsFilegroup)
 	hashBool(h, target.IsTextFile)
+	// Only hashed when set so that adding this field didn't invalidate the rule hash of every other target.
+	if target.IsHashFilegroup {
+		hashBool(h, true)
+	}
 	hashBool(h, target.IsRemoteFile)
 	hashBool(h, target.Local)
 	hashBool(h, target.SrcListFiles)

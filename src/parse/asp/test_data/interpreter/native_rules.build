@@ -1,0 +1,20 @@
+config_setting(
+    name = "on",
+    values = {"os": CONFIG.OS},
+    visibility = ["PUBLIC"],
+)
+
+config_setting(
+    name = "off",
+    values = {"os": "not-a-real-os"},
+)
+
+hash_filegroup(
+    name = "hashed",
+    srcs = ["a.txt"],
+)
+
+text_file(
+    name = "text",
+    content = "wibble",
+)

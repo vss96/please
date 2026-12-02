@@ -60,6 +60,7 @@ def build_rule(
     no_test_coverage:bool=False,
     src_list_files:bool=False,
     test_cmd_args_placeholder:str=None,
+    _hash_filegroup:bool=False,
 ):
     pass
 

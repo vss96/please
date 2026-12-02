@@ -241,6 +241,9 @@ type BuildTarget struct {
 	IsRemoteFile bool `print:"false"`
 	// Marks the target as a text_file.
 	IsTextFile bool `print:"false"`
+	// Marks the target as a hash_filegroup. Local builds compute its outputs in-process rather
+	// than running its command; remote builds still run the command.
+	IsHashFilegroup bool `print:"false"`
 	// Marks that the target was added in a post-build function.
 	AddedPostBuild bool `print:"false"`
 	// Marks that this target was modified by a pre or post build function
