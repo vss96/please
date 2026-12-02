@@ -58,6 +58,12 @@ func RecursiveCopyOrLinkFile(from string, to string, mode os.FileMode, link, fal
 	if err != nil {
 		return err
 	}
+	return RecursiveCopyOrLinkFileInfo(from, to, info, mode, link, fallback)
+}
+
+// RecursiveCopyOrLinkFileInfo is like RecursiveCopyOrLinkFile but takes the result of os.Lstat(from),
+// for callers that have already obtained it.
+func RecursiveCopyOrLinkFileInfo(from string, to string, info os.FileInfo, mode os.FileMode, link, fallback bool) error {
 	if info.IsDir() {
 		return WalkMode(from, func(name string, entry fs.DirEntry) error {
 			dest := filepath.Join(to, name[len(from):])

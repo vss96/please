@@ -28,6 +28,7 @@ go_test(
     name = "build_test",
     srcs = [
         "build_step_test.go",
+        "filegroup_test.go",
         "incrementality_test.go",
         "remote_file_test.go",
     ],
