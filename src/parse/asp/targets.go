@@ -78,6 +78,7 @@ const (
 	noTestCoverageArgIdx
 	srcListFilesIdx
 	testCmdArgsPlaceholderBuildRuleArgIdx
+	hashFilegroupArgIdx
 )
 
 // createTarget creates a new build target as part of build_rule().
@@ -116,6 +117,7 @@ func createTarget(s *scope, args []pyObject) *core.BuildTarget {
 	}
 	target.IsRemoteFile = isTruthy(urlsBuildRuleArgIdx)
 	target.IsTextFile = args[cmdBuildRuleArgIdx] == textFileCommand
+	target.IsHashFilegroup = isTruthy(hashFilegroupArgIdx)
 	target.Local = isTruthy(localBuildRuleArgIdx)
 	target.ExitOnError = isTruthy(exitOnErrorArgIdx)
 	target.SrcListFiles = isTruthy(srcListFilesIdx)

@@ -24,6 +24,7 @@ var KnownFields = map[string]bool{
 	"IsSubrepo":                   true,
 	"IsFilegroup":                 true,
 	"IsTextFile":                  true,
+	"IsHashFilegroup":             true,
 	"FileContent":                 true,
 	"IsRemoteFile":                true,
 	"Command":                     true,

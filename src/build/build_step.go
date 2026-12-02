@@ -321,8 +321,10 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 			return err
 		}
 		state.LogBuildResult(target, core.TargetBuilding, "Preparing...")
-		if err := prepareSources(state, state.Graph, target); err != nil {
-			return fmt.Errorf("Error preparing sources for %s: %s", target.Label, err)
+		if !buildsInProcess(target) {
+			if err := prepareSources(state, state.Graph, target); err != nil {
+				return fmt.Errorf("Error preparing sources for %s: %s", target.Label, err)
+			}
 		}
 
 		state.LogBuildResult(target, core.TargetBuilding, target.BuildingDescription)
@@ -528,6 +530,9 @@ func runBuildCommand(state *core.BuildState, target *core.BuildTarget, command s
 	if target.IsTextFile {
 		return nil, buildTextFile(state, target)
 	}
+	if target.IsHashFilegroup {
+		return nil, buildHashFilegroup(state, target)
+	}
 	env := core.StampedBuildEnvironment(state, target, inputHash, filepath.Join(core.RepoRoot, target.TmpDir()), target.Stamp).ToSlice()
 	log.Debug("Building target %s\nENVIRONMENT:\n%s\n%s", target.Label, env, command)
 	audit.WriteBuildCommand(target.Label.String(), env, command)
@@ -536,6 +541,12 @@ func runBuildCommand(state *core.BuildState, target *core.BuildTarget, command s
 		return nil, fmt.Errorf("Error building target %s: %s\n%s", target.Label, err, combined)
 	}
 	return out, nil
+}
+
+// buildsInProcess returns true if a local build of this target is done in-process by reading its
+// sources from their original locations, so it doesn't need them prepared in its temp directory.
+func buildsInProcess(target *core.BuildTarget) bool {
+	return target.IsTextFile || target.IsHashFilegroup
 }
 
 // buildTextFile runs the build action for text_file() rules

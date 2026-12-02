@@ -5,6 +5,7 @@ go_library(
         "clean_tmpdir_darwin.go",
         "clean_tmpdir_other.go",
         "filegroup.go",
+        "hash_filegroup.go",
         "incrementality.go",
     ],
     pgo_file = "//:pgo",
@@ -28,6 +29,7 @@ go_test(
     name = "build_test",
     srcs = [
         "build_step_test.go",
+        "hash_filegroup_test.go",
         "incrementality_test.go",
         "remote_file_test.go",
     ],
