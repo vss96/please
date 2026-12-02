@@ -1108,7 +1108,7 @@ func fetchOneRemoteFile(state *core.BuildState, target *core.BuildTarget, url st
 		filename := strings.TrimPrefix(url, "file://")
 		if !filepath.IsAbs(filename) {
 			return fmt.Errorf("URL %s must be an absolute path", url)
-		} else if strings.HasPrefix(filename, core.RepoRoot) {
+		} else if isWithinDir(filename, core.RepoRoot) {
 			return fmt.Errorf("URL %s is within the repo, you cannot use remote_file for this", url)
 		}
 		fromfile, err := os.Open(filename)
@@ -1232,6 +1232,13 @@ func (r *progressReader) Read(b []byte) (int, error) {
 	r.Done += float32(n)
 	r.Target.Progress.Store(100.0 * r.Done / r.Total)
 	return n, err
+}
+
+// isWithinDir returns true if path is dir itself or lies underneath it.
+// A plain prefix check is not enough: /repo_assets is not inside /repo.
+func isWithinDir(path, dir string) bool {
+	path, dir = filepath.Clean(path), filepath.Clean(dir)
+	return path == dir || strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // build builds a target locally, it errors if a remote worker is needed since this has beeen removed.

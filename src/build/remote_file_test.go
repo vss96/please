@@ -138,3 +138,27 @@ func TestAdditionalCACerts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "wibble", string(contents))
 }
+
+func TestFileURLWithinRepoCheck(t *testing.T) {
+	oldRoot := core.RepoRoot
+	defer func() { core.RepoRoot = oldRoot }()
+	base := t.TempDir()
+	core.RepoRoot = filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(core.RepoRoot, 0755))
+	sibling := filepath.Join(base, "repo_assets")
+	require.NoError(t, os.MkdirAll(sibling, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sibling, "blob"), []byte("hello"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(core.RepoRoot, "inside"), []byte("hello"), 0644))
+
+	fetch := func(path string) error {
+		state, target := newState("//pkg:file_url_test")
+		target.IsRemoteFile = true
+		target.Sources = []core.BuildInput{core.URLLabel("file://" + path)}
+		target.AddOutput("out")
+		require.NoError(t, os.MkdirAll(target.TmpDir(), 0755))
+		return fetchRemoteFile(state, target)
+	}
+	// A sibling directory sharing the repo root as a string prefix is outside the repo.
+	assert.NoError(t, fetch(filepath.Join(sibling, "blob")))
+	assert.ErrorContains(t, fetch(filepath.Join(core.RepoRoot, "inside")), "within the repo")
+}
