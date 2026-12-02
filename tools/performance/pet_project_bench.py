@@ -18,8 +18,12 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, seed: int = 42) -> dict:
-    """Generates a deterministic Please repository exercising all core build types."""
+def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, seed: int = 42, scale: int = 1) -> dict:
+    """Generates a deterministic Please repository exercising all core build types.
+
+    scale multiplies the number of packages in every section except remote_files (which is
+    dominated by disk I/O and is unaffected by the rule/filegroup/parse code paths).
+    """
     rng = random.Random(seed)
     if os.path.exists(root):
         shutil.rmtree(root)
@@ -71,7 +75,7 @@ def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, se
 
     # 1. //filegroups/... : 160 packages * 5 targets = 800 targets (leaf + chained + binary export_file)
     fg_pkgs = []
-    for p in range(160):
+    for p in range(160 * scale):
         pkg_rel = f"filegroups/group_{p // 10}/pkg_{p}"
         pkg_dir = os.path.join(root, pkg_rel)
         os.makedirs(pkg_dir, exist_ok=True)
@@ -125,7 +129,7 @@ def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, se
         counts["filegroups"] += 5
 
     # 2. //hash_filegroups/... : 45 packages * 2 hash_filegroup targets * 15 files = 1,350 hashed files
-    for p in range(45):
+    for p in range(45 * scale):
         pkg_rel = f"hash_filegroups/pkg_{p}"
         pkg_dir = os.path.join(root, pkg_rel)
         os.makedirs(pkg_dir, exist_ok=True)
@@ -158,7 +162,7 @@ def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, se
     # 3. //text_and_config/... : 150 packages * 6 targets = 900 targets
     large_json_line = '{"service":"api","port":8080,"retries":3,"tags":["prod","fast","v2"]},'
     large_payload = "[\n" + "\n".join(["    " + large_json_line for _ in range(600)]) + "\n]\n"
-    for p in range(150):
+    for p in range(150 * scale):
         pkg_rel = f"text_and_config/mod_{p // 10}/pkg_{p}"
         pkg_dir = os.path.join(root, pkg_rel)
         os.makedirs(pkg_dir, exist_ok=True)
@@ -240,7 +244,7 @@ def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, se
     counts["remote_files"] += 50
 
     # 5. //genrules/... : 60 packages * 3 rules (4 underlying targets incl tarball)
-    for p in range(60):
+    for p in range(60 * scale):
         pkg_rel = f"genrules/layer_{p // 10}/pkg_{p}"
         pkg_dir = os.path.join(root, pkg_rel)
         sub_dir = os.path.join(pkg_dir, "inputs")
@@ -290,7 +294,7 @@ def generate_pet_project(root: str, arcat_src: str, external_assets_dir: str, se
 
     # 6. //parse_scale/... : 1000 packages * 3 targets = 3000 targets (default target names //x:x, dense deps, filegroups & text_files)
     scale_pkgs = []
-    for p in range(1000):
+    for p in range(1000 * scale):
         leaf = f"svc_{p}"
         pkg_rel = f"parse_scale/domain_{p // 25}/{leaf}"
         pkg_dir = os.path.join(root, pkg_rel)
@@ -467,13 +471,14 @@ def main():
     parser.add_argument("--cold-runs", type=int, default=3, help="Number of iterations for cold build benchmarks")
     parser.add_argument("--warm-runs", type=int, default=5, help="Number of iterations for warm/parse benchmarks")
     parser.add_argument("--threads", type=int, default=8, help="Number of plz worker threads")
+    parser.add_argument("--scale", type=int, default=1, help="Multiply the generated project size (1 = ~4,900 targets)")
     parser.add_argument("--output", default="", help="Optional JSON file to write benchmark results")
     args = parser.parse_args()
 
     counts = {}
     if not args.skip_generate:
         print(f"Generating pet project in {args.root} ...", flush=True)
-        counts = generate_pet_project(args.root, args.arcat, args.external_assets)
+        counts = generate_pet_project(args.root, args.arcat, args.external_assets, scale=args.scale)
         print(f"Generated: {json.dumps(counts)}", flush=True)
 
     print(f"\nBenchmarking baseline/primary binary: {args.plz}", flush=True)
