@@ -545,7 +545,9 @@ func LookPath(filename string, paths []string) (string, error) {
 		for _, p2 := range strings.Split(p, ":") {
 			p3 := filepath.Join(p2, filename)
 			if _, err := os.Stat(p3); err == nil {
-				lookPathCache.Store(key, p3)
+				if filepath.IsAbs(p3) {
+					lookPathCache.Store(key, p3)
+				}
 				return p3, nil
 			}
 		}
