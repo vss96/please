@@ -43,8 +43,8 @@ func cleanTmpDir(tmpDir string) error {
 
 	libDir := filepath.Join(tmpDir, "Library")
 	// The daemons usually settle almost immediately, so start the backoff small and double it each
-	// time; the total wait across all attempts is still bounded at a bit over a second.
-	const maxAttempts = 9
+	// time; the total wait across all attempts is about 2.5s (previously 2s with fixed 1s sleeps).
+	const maxAttempts = 10
 	backoff := 5 * time.Millisecond
 	for attempt := range maxAttempts {
 		if attempt > 0 {

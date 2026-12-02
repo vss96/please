@@ -148,6 +148,19 @@ func TestOutputDir(t *testing.T) {
 	assert.Equal(t, core.Reused, target.State())
 }
 
+// TestOutputDirWithNestedOptionalOutputs checks optional outputs that glob into an output dir, which has
+// been flattened into the tmp dir by the time outputs are moved.
+func TestOutputDirWithNestedOptionalOutputs(t *testing.T) {
+	state, target := newState("//package1:target_opt_dir")
+	target.Command = "mkdir OUT_DIR && echo l > OUT_DIR/a.log && echo x > OUT_DIR/b.txt"
+	target.OutputDirectories = append(target.OutputDirectories, "OUT_DIR")
+	target.OptionalOutputs = []string{"OUT_DIR/*.log"}
+	require.NoError(t, buildTarget(t.Context(), state, target, false))
+	assert.Equal(t, core.Built, target.State())
+	assert.FileExists(t, filepath.Join(target.OutDir(), "a.log"))
+	assert.FileExists(t, filepath.Join(target.OutDir(), "b.txt"))
+}
+
 func TestOutputDirDoubleStar(t *testing.T) {
 	newTarget := func(withDoubleStar bool) (*core.BuildState, *core.BuildTarget) {
 		// Test modifying a command in the post-build function.

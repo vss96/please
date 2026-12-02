@@ -336,7 +336,6 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 
 		// Add optional outputs to target metadata
 		metadata.OptionalOutputs = make([]string, 0)
-		// N.B. moveOutputs relies on this being the full set of optional outputs in the tmp dir.
 		for _, output := range fs.Glob(fs.HostFS, state.Config.Parse.BuildFileName, target.TmpDir(), target.OptionalOutputs, nil, true) {
 			log.Debug("Add discovered optional output to metadata %s", output)
 			metadata.OptionalOutputs = append(metadata.OptionalOutputs, output)
@@ -390,7 +389,7 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 	}
 
 	state.LogBuildResult(target, core.TargetBuilding, "Collecting outputs...")
-	outs, outputsChanged, outputHashes, err := moveOutputs(state, target, metadata.OptionalOutputs)
+	outs, outputsChanged, outputHashes, err := moveOutputs(state, target)
 	if err != nil {
 		return fmt.Errorf("error moving outputs for target %s: %w", target.Label, err)
 	}
@@ -716,7 +715,7 @@ func copyOutDir(target *core.BuildTarget, from string, to string) ([]string, err
 // As well as the outputs and whether they changed, it returns the content hashes of each (non-optional)
 // output in its final location, keyed by full output path, for any outputs whose hash is known to
 // reflect what is now on disk. Callers can use these to avoid re-reading the outputs.
-func moveOutputs(state *core.BuildState, target *core.BuildTarget, optionalOutputs []string) ([]string, bool, map[string][]byte, error) {
+func moveOutputs(state *core.BuildState, target *core.BuildTarget) ([]string, bool, map[string][]byte, error) {
 	changed := false
 	tmpDir := target.TmpDir()
 	outDir := target.OutDir()
@@ -750,8 +749,9 @@ func moveOutputs(state *core.BuildState, target *core.BuildTarget, optionalOutpu
 		log.Debug("Outputs for %s are unchanged", target.Label)
 	}
 	// Optional outputs get moved but don't contribute to the hash or for incrementality.
-	// Glob patterns are supported on these; they were already expanded into optionalOutputs after the build.
-	for _, output := range optionalOutputs {
+	// Glob patterns are supported on these. This globs again rather than reusing metadata.OptionalOutputs,
+	// because output directories have been flattened into tmpDir since that was computed.
+	for _, output := range fs.Glob(fs.HostFS, state.Config.Parse.BuildFileName, tmpDir, target.OptionalOutputs, nil, true) {
 		log.Debug("Discovered optional output %s", output)
 		tmpOutput := filepath.Join(tmpDir, output)
 		realOutput := filepath.Join(outDir, output)
@@ -769,7 +769,7 @@ func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, rea
 	// Hash the file. We force a recalculation (which also skips reading xattrs) because this file
 	// was just created by the build; any xattr on it may have been copied from some other file
 	// (e.g. by cp on macOS) and not reflect its current contents.
-	// remote_file is the exception: fetchOneRemoteFile already set this path's hash while downloading.
+	// remote_file is the exception: fetchOneRemoteFile always sets this path's hash while fetching it.
 	newHash, err := state.PathHasher.Hash(tmpOutput, !target.IsRemoteFile, true, false)
 	if err != nil {
 		return true, nil, err
@@ -1206,9 +1206,11 @@ func fetchOneRemoteFile(state *core.BuildState, target *core.BuildTarget, url st
 			return fmt.Errorf("Error copying %s: %w", url, err)
 		}
 		defer fromfile.Close()
-		if _, err := io.Copy(f, fromfile); err != nil {
+		h := state.PathHasher.NewHash()
+		if _, err := io.Copy(io.MultiWriter(f, h), fromfile); err != nil {
 			return fmt.Errorf("Error copying %s: %w", url, err)
 		}
+		state.PathHasher.SetHash(tmpPath, h.Sum(nil))
 		return nil
 	}
 	req, err := http.NewRequest("GET", url, nil)
