@@ -769,7 +769,8 @@ func moveOutput(state *core.BuildState, target *core.BuildTarget, tmpOutput, rea
 	// Hash the file. We force a recalculation (which also skips reading xattrs) because this file
 	// was just created by the build; any xattr on it may have been copied from some other file
 	// (e.g. by cp on macOS) and not reflect its current contents.
-	newHash, err := state.PathHasher.Hash(tmpOutput, true, true, false)
+	// remote_file is the exception: fetchOneRemoteFile already set this path's hash while downloading.
+	newHash, err := state.PathHasher.Hash(tmpOutput, !target.IsRemoteFile, true, false)
 	if err != nil {
 		return true, nil, err
 	}

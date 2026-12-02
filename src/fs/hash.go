@@ -210,6 +210,7 @@ func (hasher *PathHasher) moveOrCopyHash(oldPath, newPath string, copy bool) {
 // This is used for remote files where we download them & therefore know the hash as they come in.
 // TODO(peterebden): We should probably use this more for things like caches and so forth...
 func (hasher *PathHasher) SetHash(path string, hash []byte) {
+	path = hasher.ensureRelative(path)
 	shard := hasher.shard(path)
 	shard.mutex.Lock()
 	shard.memo[path] = hash
