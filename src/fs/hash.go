@@ -3,6 +3,7 @@ package fs
 import (
 	"fmt"
 	"hash"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"os"
@@ -19,16 +20,38 @@ var boolTrueHashValue = []byte{2}
 // The format we serialise times in when checking whether something has changed (when we do it by timestamp)
 const timeFormat = "2006-01-02 15:04:05.000000000"
 
+// numHashShards is the number of shards the PathHasher's memo is split into. Many build workers
+// hash files concurrently; sharding by path keeps them from contending on a single lock.
+// Must be a power of two.
+const numHashShards = 64
+
+// hashBufSize is the size of the buffers used to read files while hashing them.
+const hashBufSize = 64 * 1024
+
+// hashBufPool holds read buffers for fileHash so we don't allocate (and zero) a fresh one per file.
+var hashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, hashBufSize)
+		return &b
+	},
+}
+
 // A PathHasher is responsible for hashing & remembering paths.
 type PathHasher struct {
 	new       func() hash.Hash
-	memo      map[string][]byte
-	wait      map[string]*pendingHash
-	mutex     sync.RWMutex
+	shards    [numHashShards]hashShard
+	seed      maphash.Seed
 	root      string
 	xattrName string
 	useXattrs bool
 	algo      string
+}
+
+// A hashShard holds the memoised & in-flight hashes for a subset of paths.
+type hashShard struct {
+	mutex sync.RWMutex
+	memo  map[string][]byte
+	wait  map[string]*pendingHash
 }
 
 type pendingHash struct {
@@ -43,15 +66,24 @@ func NewPathHasher(root string, useXattrs bool, hash func() hash.Hash, algo stri
 	if algo != "sha1" {
 		hashSuffix = "_" + algo
 	}
-	return &PathHasher{
+	hasher := &PathHasher{
 		new:       hash,
-		memo:      map[string][]byte{},
-		wait:      map[string]*pendingHash{},
+		seed:      maphash.MakeSeed(),
 		root:      root,
 		useXattrs: useXattrs,
 		xattrName: "user.plz_hash" + hashSuffix,
 		algo:      algo,
 	}
+	for i := range hasher.shards {
+		hasher.shards[i].memo = map[string][]byte{}
+		hasher.shards[i].wait = map[string]*pendingHash{}
+	}
+	return hasher
+}
+
+// shard returns the shard responsible for the given (already relativised) path.
+func (hasher *PathHasher) shard(path string) *hashShard {
+	return &hasher.shards[maphash.String(hasher.seed, path)&(numHashShards-1)]
 }
 
 // Size returns the size of the hash this hasher will return, in bytes.
@@ -82,10 +114,11 @@ func (hasher *PathHasher) AlgoName() string {
 // TODO(peterebden): ensure that xattrs are marked correctly on cache retrieval.
 func (hasher *PathHasher) Hash(path string, recalc, store, timestamp bool) ([]byte, error) {
 	path = hasher.ensureRelative(path)
+	shard := hasher.shard(path)
 	if !recalc {
-		hasher.mutex.RLock()
-		cached, present := hasher.memo[path]
-		hasher.mutex.RUnlock()
+		shard.mutex.RLock()
+		cached, present := shard.memo[path]
+		shard.mutex.RUnlock()
 		if present && cached != nil {
 			return cached, nil
 		} else if present {
@@ -97,25 +130,27 @@ func (hasher *PathHasher) Hash(path string, recalc, store, timestamp bool) ([]by
 	}
 	// This check is important; if the file doesn't exist now, we don't want that
 	// recorded forever in hasher.wait since it might get created later.
-	if !PathExists(path) {
+	// The result of the Lstat is reused below so we don't have to stat the file twice.
+	info, err := os.Lstat(path)
+	if err != nil {
 		return nil, fmt.Errorf("cannot calculate hash for %s: %s", path, os.ErrNotExist)
 	}
-	hasher.mutex.Lock()
-	if pending, present := hasher.wait[path]; present {
-		hasher.mutex.Unlock()
+	shard.mutex.Lock()
+	if pending, present := shard.wait[path]; present {
+		shard.mutex.Unlock()
 		<-pending.Ch
 		return pending.Hash, pending.Err
 	}
 	pending := &pendingHash{Ch: make(chan struct{})}
-	hasher.wait[path] = pending
-	hasher.mutex.Unlock()
-	result, err := hasher.hash(path, store, !recalc, timestamp)
-	hasher.mutex.Lock()
+	shard.wait[path] = pending
+	shard.mutex.Unlock()
+	result, err := hasher.hashInfo(path, info, store, !recalc, timestamp)
+	shard.mutex.Lock()
 	if err == nil {
-		hasher.memo[path] = result
+		shard.memo[path] = result
 	}
-	delete(hasher.wait, path)
-	hasher.mutex.Unlock()
+	delete(shard.wait, path)
+	shard.mutex.Unlock()
 	pending.Hash = result
 	pending.Err = err
 	close(pending.Ch)
@@ -147,18 +182,27 @@ func (hasher *PathHasher) MoveHash(oldPath, newPath string) {
 func (hasher *PathHasher) moveOrCopyHash(oldPath, newPath string, copy bool) {
 	oldPath = hasher.ensureRelative(oldPath)
 	newPath = hasher.ensureRelative(newPath)
-	hasher.mutex.Lock()
-	defer hasher.mutex.Unlock()
-	if oldHash, present := hasher.memo[oldPath]; present {
-		hasher.memo[newPath] = oldHash
+	oldShard := hasher.shard(oldPath)
+	newShard := hasher.shard(newPath)
+	// Paths can be in different shards; we never hold two shard locks at once so there's no
+	// lock ordering to worry about.
+	oldShard.mutex.Lock()
+	oldHash, present := oldShard.memo[oldPath]
+	if present && !copy && strings.HasPrefix(oldPath, "plz-out/tmp") {
 		// If the path is in plz-out/tmp we aren't ever going to use it again, so free some space.
-		if !copy && strings.HasPrefix(oldPath, "plz-out/tmp") {
-			delete(hasher.memo, oldPath)
-		}
+		delete(oldShard.memo, oldPath)
+	}
+	oldShard.mutex.Unlock()
+	if present {
+		newShard.mutex.Lock()
+		newShard.memo[newPath] = oldHash
+		newShard.mutex.Unlock()
 	} else if copy {
 		// If we don't already have the hash, we mark this as a file not to read xattrs from
 		// (usually these are filegroups and it's not correct to do that).
-		hasher.memo[newPath] = nil
+		newShard.mutex.Lock()
+		newShard.memo[newPath] = nil
+		newShard.mutex.Unlock()
 	}
 }
 
@@ -166,9 +210,11 @@ func (hasher *PathHasher) moveOrCopyHash(oldPath, newPath string, copy bool) {
 // This is used for remote files where we download them & therefore know the hash as they come in.
 // TODO(peterebden): We should probably use this more for things like caches and so forth...
 func (hasher *PathHasher) SetHash(path string, hash []byte) {
-	hasher.mutex.Lock()
-	hasher.memo[path] = hash
-	hasher.mutex.Unlock()
+	path = hasher.ensureRelative(path)
+	shard := hasher.shard(path)
+	shard.mutex.Lock()
+	shard.memo[path] = hash
+	shard.mutex.Unlock()
 	hasher.storeHash(path, hash)
 }
 
@@ -176,12 +222,23 @@ func (hasher *PathHasher) SetHash(path string, hash []byte) {
 // (for example a download) has replaced the path and we don't know its new hash.
 func (hasher *PathHasher) Invalidate(path string) {
 	path = hasher.ensureRelative(path)
-	hasher.mutex.Lock()
-	delete(hasher.memo, path)
-	hasher.mutex.Unlock()
+	shard := hasher.shard(path)
+	shard.mutex.Lock()
+	delete(shard.memo, path)
+	shard.mutex.Unlock()
 }
 
 func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		// Let fileHash produce the error, as it always has.
+		info = nil
+	}
+	return hasher.hashInfo(path, info, store, read, timestamp)
+}
+
+// hashInfo is as hash, but takes the result of a previous Lstat of the path (which may be nil if it failed).
+func (hasher *PathHasher) hashInfo(path string, info os.FileInfo, store, read, timestamp bool) ([]byte, error) {
 	// Try to read xattrs first so we don't have to hash the whole thing.
 	if read && strings.HasPrefix(path, "plz-out/") && hasher.useXattrs {
 		if b, err := xattr.LGet(path, hasher.xattrName); err == nil {
@@ -189,8 +246,8 @@ func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte
 		}
 	}
 	h := hasher.new()
-	info, err := os.Lstat(path)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+	var err error
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
 		// Handle symlinks specially (don't attempt to read their contents).
 		dest, err := os.Readlink(path)
 		if err != nil {
@@ -209,7 +266,7 @@ func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte
 			return h.Sum(nil), err
 		}
 		return h.Sum(nil), nil
-	} else if err == nil && info.IsDir() {
+	} else if info != nil && info.IsDir() {
 		err = WalkMode(path, func(p string, entry fs.DirEntry) error {
 			if entry.Type()&fs.ModeSymlink == fs.ModeSymlink {
 				// Is a symlink, must verify that it's not absolute.
@@ -272,9 +329,22 @@ func (hasher *PathHasher) fileHash(h hash.Hash, filename string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(h, file)
-	file.Close()
-	return err
+	defer file.Close()
+	// N.B. We deliberately don't use io.Copy / io.CopyBuffer here: *os.File implements io.WriterTo,
+	//      which on most platforms falls back to allocating a fresh 32KB buffer for every file.
+	buf := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(buf)
+	for {
+		n, err := file.Read(*buf)
+		if n > 0 {
+			h.Write((*buf)[:n])
+		}
+		if err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
 }
 
 // Calculate the hash of a single file based on it's last modified timestamp

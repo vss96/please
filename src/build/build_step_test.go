@@ -148,6 +148,19 @@ func TestOutputDir(t *testing.T) {
 	assert.Equal(t, core.Reused, target.State())
 }
 
+// TestOutputDirWithNestedOptionalOutputs checks optional outputs that glob into an output dir, which has
+// been flattened into the tmp dir by the time outputs are moved.
+func TestOutputDirWithNestedOptionalOutputs(t *testing.T) {
+	state, target := newState("//package1:target_opt_dir")
+	target.Command = "mkdir OUT_DIR && echo l > OUT_DIR/a.log && echo x > OUT_DIR/b.txt"
+	target.OutputDirectories = append(target.OutputDirectories, "OUT_DIR")
+	target.OptionalOutputs = []string{"OUT_DIR/*.log"}
+	require.NoError(t, buildTarget(t.Context(), state, target, false))
+	assert.Equal(t, core.Built, target.State())
+	assert.FileExists(t, filepath.Join(target.OutDir(), "a.log"))
+	assert.FileExists(t, filepath.Join(target.OutDir(), "b.txt"))
+}
+
 func TestOutputDirDoubleStar(t *testing.T) {
 	newTarget := func(withDoubleStar bool) (*core.BuildState, *core.BuildTarget) {
 		// Test modifying a command in the post-build function.
@@ -667,4 +680,83 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Exit(m.Run())
+}
+
+// newGoldenHashTarget sets up a representative target (deps, sources, tools, outputs, labels etc.)
+// used to check that its hashes don't change.
+func newGoldenHashTarget() (*core.BuildState, *core.BuildTarget) {
+	state, target := newState("//pypkg:golden_hash")
+	dep1 := core.NewBuildTarget(core.ParseBuildLabel("//package1:golden_dep1", ""))
+	dep2 := core.NewBuildTarget(core.ParseBuildLabel("//package3:golden_dep2", ""))
+	dep2.AddOutput("file1")
+	state.Graph.AddTarget(dep1)
+	state.Graph.AddTarget(dep2)
+	// Deliberately declared out of order; ruleHash sorts them.
+	target.AddDependency(dep2.Label)
+	target.AddDependency(dep1.Label)
+	target.AddSource(core.FileLabel{File: "file1.py", Package: "pypkg"})
+	target.AddSource(core.FileLabel{File: "__init__.py", Package: "pypkg"})
+	target.AddSource(dep2.Label)
+	target.AddTool(core.FileLabel{File: "local_remote_file.txt", Package: ""})
+	target.AddOutput("out1")
+	target.AddOutput("out2")
+	target.AddOptionalOutput("opt_*")
+	target.AddLabel("golden")
+	target.AddLicence("MIT")
+	target.Visibility = []core.BuildLabel{core.WholeGraph[0]}
+	target.Command = "echo hello > $OUTS"
+	return state, target
+}
+
+// TestRuleAndSourceHashGolden checks that the rule & source hashes of a representative target are
+// byte-identical to the ones produced before the hashing performance changes (vss96/please#3).
+func TestRuleAndSourceHashGolden(t *testing.T) {
+	state, target := newGoldenHashTarget()
+	assert.Equal(t, "hxDW1vGhpewJhwsUsq1qGXMdTPA", b64(RuleHash(state, target, false, false)))
+	assert.Equal(t, "hxDW1vGhpewJhwsUsq1qGXMdTPA", b64(RuleHash(state, target, false, true)))
+	assert.Equal(t, "hxDW1vGhpewJhwsUsq1qGXMdTPA", b64(ruleHash(state, target, true)))
+	h, err := sourceHash(state, target)
+	require.NoError(t, err)
+	assert.Equal(t, "zBDkSKTge8DmFL/Ic+KaDsuZtas", b64(h))
+}
+
+// TestOutputHashOfFreshlyBuiltTarget checks that the output hash we record from the hashes calculated
+// while moving outputs is identical to one calculated from scratch from the files on disk.
+func TestOutputHashOfFreshlyBuiltTarget(t *testing.T) {
+	for name, outs := range map[string][]string{
+		"single": {"fresh_single"},
+		"multi":  {"fresh_multi1", "fresh_multi2", "fresh_multi3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, target := newState("//package1:fresh_" + name)
+			for _, out := range outs {
+				target.AddOutput(out)
+			}
+			target.Command = "for OUT in $OUTS; do echo $OUT > $OUT; done"
+			require.NoError(t, buildTarget(t.Context(), state, target, false))
+			assert.Equal(t, core.Built, target.State())
+			recorded, err := state.TargetHasher.OutputHash(target)
+			require.NoError(t, err)
+
+			// A fresh hasher with nothing memoised must agree.
+			fresh := newTargetHasher(state).(*targetHasher)
+			state.PathHasher = fs.NewPathHasher(core.RepoRoot, false, state.PathHasher.NewHash, state.PathHasher.AlgoName())
+			expected, err := fresh.outputHash(target)
+			require.NoError(t, err)
+			assert.Equal(t, expected, recorded)
+		})
+	}
+}
+
+func TestCheckRuleHashesErrorListsAllTypes(t *testing.T) {
+	state, target := newState("//package3:target1")
+	target.AddOutput("file1")
+	b, _ := state.TargetHasher.OutputHash(target)
+	// A sha1-length hash that's wrong: we should still report the actual hash of every type.
+	target.Hashes = []string{"630bff40cc8d5329e6176779493281ddb3e0add3"}
+	err := checkRuleHashes(state, target, b)
+	require.Error(t, err)
+	for _, hasher := range state.OutputHashCheckers() {
+		assert.Contains(t, err.Error(), hasher.AlgoName()+": ")
+	}
 }
