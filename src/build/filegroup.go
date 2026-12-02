@@ -125,15 +125,21 @@ func (builder *filegroupBuilder) Build(state *core.BuildState, target *core.Buil
 		// in builder.built and we will attempt to build it ourselves.
 		<-ch
 	}
-	changed, err := builder.build(state, target, from, to, fromInfo)
-	builder.mutex.Lock()
-	if err == nil {
-		builder.built[to] = changed
-	}
-	ch := builder.pending[to]
-	delete(builder.pending, to)
-	builder.mutex.Unlock()
-	close(ch)
+	// Release waiters in a defer so a panic in build() (recovered by buildTarget) can't strand them.
+	// Only a build that returned without error is recorded; waiters retry otherwise.
+	succeeded, changed := false, false
+	defer func() {
+		builder.mutex.Lock()
+		if succeeded {
+			builder.built[to] = changed
+		}
+		ch := builder.pending[to]
+		delete(builder.pending, to)
+		builder.mutex.Unlock()
+		close(ch)
+	}()
+	changed, err = builder.build(state, target, from, to, fromInfo)
+	succeeded = err == nil
 	return changed, err
 }
 
