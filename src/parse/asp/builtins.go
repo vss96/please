@@ -213,7 +213,10 @@ func buildRule(s *scope, args []pyObject) pyObject {
 	s.Assert(s.pkg.Target(target.Label.Name) == nil, "Duplicate build target in %s: %s", s.pkg.Name, target.Label.Name)
 	populateTarget(s, target, args)
 	s.state.AddTarget(s.pkg, target)
-	s.pkg.Metadata.RegisterTargetStatement(target.Label, s.CurrentBuildStatement())
+	if s.state.ParseMetadata {
+		// Guarded to avoid allocating the statement provider closure when metadata isn't being tracked.
+		s.pkg.Metadata.RegisterTargetStatement(target.Label, s.CurrentBuildStatement())
+	}
 
 	if s.Callback {
 		target.AddedPostBuild = true
@@ -362,7 +365,7 @@ func subinclude(s *scope, args []pyObject) pyObject {
 		labels = append(labels, t.Label)
 	}
 	s.metadataRegisterSubincludes(labels)
-	if s.pkg != nil {
+	if s.pkg != nil && s.state.ParseMetadata {
 		s.pkg.Metadata.RegisterSubincludeStatement(s.CurrentBuildStatement())
 	}
 	return None

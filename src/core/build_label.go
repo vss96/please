@@ -121,15 +121,51 @@ func validateSuffixes(pkgName, name string) error {
 	return nil
 }
 
+// invalidPackageNameChars and invalidTargetNameChars are lookup tables of the bytes that may not
+// appear in package and target names respectively. They're all ASCII so a byte-wise scan is
+// equivalent to scanning runes.
+var (
+	invalidPackageNameChars = makeByteSet(`|$*?[]{}:()&\`)
+	invalidTargetNameChars  = makeByteSet(`|$*?[]{}:()&/\`)
+)
+
+func makeByteSet(chars string) (set [256]bool) {
+	for i := 0; i < len(chars); i++ {
+		set[chars[i]] = true
+	}
+	return set
+}
+
 // validatePackageName checks whether this string is a valid package name and returns true if so.
+// It must not start or end with a slash, contain any of invalidPackageNameChars, or contain "//".
 func validatePackageName(name string) bool {
-	return name == "" || (name[0] != '/' && name[len(name)-1] != '/' && !strings.ContainsAny(name, `|$*?[]{}:()&\`) && !strings.Contains(name, "//"))
+	if name == "" {
+		return true
+	} else if name[0] == '/' || name[len(name)-1] == '/' {
+		return false
+	}
+	var prev byte
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if invalidPackageNameChars[c] || (c == '/' && prev == '/') {
+			return false
+		}
+		prev = c
+	}
+	return true
 }
 
 // validateTargetName checks whether this string is a valid target name and returns true if so.
 func validateTargetName(name string) bool {
-	return name != "" && !strings.ContainsAny(name, `|$*?[]{}:()&/\`) && (name[0] != '.' || name == "...") &&
-		!strings.HasSuffix(name, buildDirSuffix) && !strings.HasSuffix(name, testDirSuffix)
+	if name == "" || (name[0] == '.' && name != "...") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if invalidTargetNameChars[name[i]] {
+			return false
+		}
+	}
+	return !strings.HasSuffix(name, buildDirSuffix) && !strings.HasSuffix(name, testDirSuffix)
 }
 
 // ParseBuildLabel parses a single build label from a string. Panics on failure.
@@ -142,13 +178,13 @@ func ParseBuildLabel(target, currentPath string) BuildLabel {
 }
 
 // SplitLabelAnnotation splits the build label from the annotation
+// If there is more than one "|", the annotation is empty and only the part before the first is returned.
 func SplitLabelAnnotation(target string) (string, string) {
-	parts := strings.Split(target, "|")
-	annotation := ""
-	if len(parts) == 2 {
-		annotation = parts[1]
+	label, annotation, found := strings.Cut(target, "|")
+	if !found || strings.IndexByte(annotation, '|') != -1 {
+		return label, ""
 	}
-	return parts[0], annotation
+	return label, annotation
 }
 
 // TryParseBuildLabel attempts to parse a single build label from a string. Returns an error if unsuccessful.

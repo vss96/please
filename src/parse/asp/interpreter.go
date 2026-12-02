@@ -363,20 +363,24 @@ func (s *scope) parseAnnotatedLabelInPackage(label string, pkg *core.Package) co
 	return s.parseLabelInPackage(label, pkg)
 }
 
+// hostArchName is the name of the host architecture (e.g. linux_amd64), which is the default subrepo.
+var hostArchName = func() string {
+	arch := cli.HostArch()
+	return arch.String()
+}()
+
 // parseLabelInPackage parses a build label in the scope of the package given the current scope.
 func (s *scope) parseLabelInPackage(label string, pkg *core.Package) core.BuildLabel {
 	if p, name, subrepo := core.ParseBuildLabelParts(label, pkg.Name, pkg.SubrepoName); name != "" {
-		arch := cli.HostArch()
-
 		subrepo, subrepoArch := core.SplitSubrepoArch(subrepo)
 
 		// Strip out the host arch as that's the default
-		if subrepo == arch.String() {
+		if subrepo != "" && subrepo == hostArchName {
 			subrepo = ""
 		}
 
 		// Similarly trim the architecture if it's the host subrepo
-		if subrepoArch == arch.String() {
+		if subrepoArch != "" && subrepoArch == hostArchName {
 			subrepoArch = ""
 		}
 

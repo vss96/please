@@ -59,15 +59,11 @@ func Run(targets, preTargets []core.BuildLabel, state *core.BuildState, progress
 
 	topctx, cancel := context.WithCancelCause(context.Background())
 	r := runner{
-		state:    state,
-		arch:     arch,
-		progress: progress,
-		buildOnce: cmap.NewErrMap[core.BuildLabel, *core.BuildTarget](cmap.DefaultShardCount, func(l core.BuildLabel) uint64 {
-			return cmap.XXHashes(l.Subrepo, l.PackageName, l.Name)
-		}, nil),
-		parseOnce: cmap.New[core.BuildLabel, struct{}](cmap.DefaultShardCount, func(l core.BuildLabel) uint64 {
-			return cmap.XXHashes(l.Subrepo, l.PackageName, l.Name)
-		}),
+		state:         state,
+		arch:          arch,
+		progress:      progress,
+		buildOnce:     cmap.NewErrMap[core.BuildLabel, *core.BuildTarget](cmap.DefaultShardCount, core.HashBuildLabel, nil),
+		parseOnce:     cmap.New[core.BuildLabel, struct{}](cmap.DefaultShardCount, core.HashBuildLabel),
 		preloadOnce:   cmap.NewErrMap[string, struct{}](cmap.SmallShardCount, cmap.XXHash, nil),
 		localLimiter:  make(limiter, state.Config.Please.NumThreads),
 		remoteLimiter: make(limiter, state.Config.NumRemoteExecutors()),

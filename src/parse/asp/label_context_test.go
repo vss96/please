@@ -121,3 +121,25 @@ func TestParseLabelContext(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkParseLabelInPackage(b *testing.B) {
+	s := newScope("src/core", "", "")
+	b.Run("relative", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			s.parseLabelInPackage(":core", s.pkg)
+		}
+	})
+	b.Run("absolute", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			s.parseLabelInPackage("//src/parse/asp:asp", s.pkg)
+		}
+	})
+	b.Run("subrepo", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			s.parseLabelInPackage("///go//tools:please_go", s.pkg)
+		}
+	})
+}
