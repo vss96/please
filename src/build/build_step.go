@@ -271,7 +271,7 @@ func buildTarget(ctx context.Context, state *core.BuildState, target *core.Build
 				return err
 			}
 			if changed {
-				if _, err := calculateAndCheckRuleHash(state, target); err != nil {
+				if err := checkFilegroupOutputs(state, target); err != nil {
 					return err
 				}
 				target.SetState(core.Built)

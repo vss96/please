@@ -4,9 +4,9 @@
 // system and have a custom implementation and (2) multiple filegroups can output
 // the same file. This does lead to a potential race condition where we have to
 // be sure to build each output file only once.
-// Currently this is implemented by a single thread that builds them all; there
-// are other schemes we could have but this is simple enough (and since we link
-// them rather than copying there should not be a lot of I/O wait).
+// This is implemented by synchronising on each destination path: the first caller
+// to request a given output builds it while any others wait for it to finish, but
+// outputs at different paths can be built concurrently.
 
 package build
 
@@ -27,9 +27,7 @@ var goModOnce sync.Once
 
 // Init initialises common resources for the build package.
 func Init(state *core.BuildState) {
-	theFilegroupBuilder = &filegroupBuilder{
-		built: map[string]bool{},
-	}
+	theFilegroupBuilder = newFilegroupBuilder()
 	state.TargetHasher = newTargetHasher(state)
 }
 
@@ -38,26 +36,64 @@ func Init(state *core.BuildState) {
 // file, which means that if built simultaneously they can fight with one another.
 type filegroupBuilder struct {
 	mutex sync.Mutex
+	// built records the outputs that have been successfully built, and whether they changed.
 	built map[string]bool
+	// pending records outputs that are currently being built by another goroutine.
+	pending map[string]chan struct{}
+}
+
+func newFilegroupBuilder() *filegroupBuilder {
+	return &filegroupBuilder{
+		built:   map[string]bool{},
+		pending: map[string]chan struct{}{},
+	}
 }
 
 var theFilegroupBuilder *filegroupBuilder
 
-func isSameFileContent(state *core.BuildState, hashTimestamp bool, from, to string) (bool, error) {
-	if !fs.PathExists(to) {
-		return false, nil
+// isSameFileContent returns true if the file at 'to' already has the same content as 'from'.
+// fromInfo is the result of os.Lstat(from), which the caller has already done.
+// It also returns whether 'to' exists at all.
+func isSameFileContent(state *core.BuildState, hashTimestamp bool, from, to string, fromInfo os.FileInfo) (same, exists bool, err error) {
+	if from == to {
+		// from and to are the same path (which handles all dirs cases)
+		return true, true, nil
 	}
-	if from == to || fs.IsSameFile(from, to) {
-		// from and to are the same path (which handles all dirs cases) or the same inode (hardlinks to the same file)
-		return true, nil
+	toInfo, err := os.Lstat(to)
+	if err != nil {
+		return false, !os.IsNotExist(err), nil
 	}
-
+	if sameFile(from, to, fromInfo, toInfo) {
+		// same inode (hardlinks to the same file)
+		return true, true, nil
+	}
 	h1, err := state.PathHasher.Hash(from, false, true, hashTimestamp)
 	if err != nil {
-		return false, err
+		return false, true, err
 	}
 	h2, err := state.PathHasher.Hash(to, false, true, hashTimestamp)
-	return bytes.Equal(h1, h2), err
+	return bytes.Equal(h1, h2), true, err
+}
+
+// sameFile returns true if from and to refer to the same underlying file, following symlinks.
+// It is equivalent to fs.IsSameFile but reuses the given Lstat results where they aren't symlinks,
+// which avoids re-statting them.
+func sameFile(from, to string, fromInfo, toInfo os.FileInfo) bool {
+	if fromInfo.Mode()&os.ModeSymlink != 0 {
+		info, err := os.Stat(from)
+		if err != nil {
+			return false
+		}
+		fromInfo = info
+	}
+	if toInfo.Mode()&os.ModeSymlink != 0 {
+		info, err := os.Stat(to)
+		if err != nil {
+			return false
+		}
+		toInfo = info
+	}
+	return os.SameFile(fromInfo, toInfo)
 }
 
 // Build builds a single filegroup file. Returns whether any files are changed or should be if there hadn't been an
@@ -66,35 +102,66 @@ func (builder *filegroupBuilder) Build(state *core.BuildState, target *core.Buil
 	// Verify that the source actually exists. It is otherwise possible to get through here
 	// without in certain circumstances (basically if another filegroup outputs the same file
 	// from a genrule and has been built already, because we have it in builder.built).
-	if !fs.PathExists(from) {
+	fromInfo, err := os.Lstat(from)
+	if err != nil {
 		return true, fmt.Errorf("Can't build %s: input %s does not exist", target, from)
 	}
-	builder.mutex.Lock()
-	defer builder.mutex.Unlock()
-	if changed, present := builder.built[to]; present {
-		return changed, nil // File's already been built.
+	for {
+		builder.mutex.Lock()
+		if changed, present := builder.built[to]; present {
+			builder.mutex.Unlock()
+			return changed, nil // File's already been built.
+		}
+		ch, present := builder.pending[to]
+		if !present {
+			// We are responsible for building this file.
+			ch = make(chan struct{})
+			builder.pending[to] = ch
+			builder.mutex.Unlock()
+			break
+		}
+		builder.mutex.Unlock()
+		// Someone else is building it; wait for them then check again. If they failed, the file won't be
+		// in builder.built and we will attempt to build it ourselves.
+		<-ch
 	}
-	if same, err := isSameFileContent(state, target.HashLastModified(), from, to); err != nil {
+	changed, err := builder.build(state, target, from, to, fromInfo)
+	builder.mutex.Lock()
+	if err == nil {
+		builder.built[to] = changed
+	}
+	ch := builder.pending[to]
+	delete(builder.pending, to)
+	builder.mutex.Unlock()
+	close(ch)
+	return changed, err
+}
+
+// build does the actual work of building a single filegroup file.
+// The caller must have exclusive ownership of 'to'.
+func (builder *filegroupBuilder) build(state *core.BuildState, target *core.BuildTarget, from, to string, fromInfo os.FileInfo) (bool, error) {
+	same, exists, err := isSameFileContent(state, target.HashLastModified(), from, to, fromInfo)
+	if err != nil {
 		return false, err
 	} else if same {
 		// File exists already and is the same file. Nothing to do.
-		builder.built[to] = false
 		state.PathHasher.CopyHash(from, to)
 		return false, nil
 	}
 	// Must actually build the file.
-	if err := fs.RemoveAll(to); err != nil {
-		return true, err
-	} else if err := fs.EnsureDir(to); err != nil {
-		return true, err
-	} else {
-		// Copy source files when they're binary to avoid nuking their permissions.
-		isSourceFile := !strings.HasPrefix(from, "plz-out/")
-		if err := fs.RecursiveCopyOrLinkFile(from, to, target.OutMode(), !target.IsBinary || !isSourceFile, true); err != nil {
+	if exists {
+		if err := fs.RemoveAll(to); err != nil {
 			return true, err
 		}
 	}
-	builder.built[to] = true
+	if err := fs.EnsureDir(to); err != nil {
+		return true, err
+	}
+	// Copy source files when they're binary to avoid nuking their permissions.
+	isSourceFile := !strings.HasPrefix(from, "plz-out/")
+	if err := fs.RecursiveCopyOrLinkFileInfo(from, to, fromInfo, target.OutMode(), !target.IsBinary || !isSourceFile, true); err != nil {
+		return true, err
+	}
 	state.PathHasher.CopyHash(from, to)
 	return true, nil
 }
@@ -161,6 +228,33 @@ func buildFilegroupSources(state *core.BuildState, target *core.BuildTarget, src
 		goModOnce.Do(writeGoMod)
 	}
 	return changed, nil
+}
+
+// checkFilegroupOutputs performs the post-build steps for a filegroup whose outputs have changed.
+// If the filegroup has hashes to verify, or we're explicitly calculating hashes (i.e. `plz hash`), this
+// calculates its output hash immediately and checks it. Otherwise we only need to set permissions on
+// binary outputs; the output hash is calculated lazily by the TargetHasher if anything needs it later
+// (e.g. $(hash) replacements or --show_hashes), which avoids re-reading every output of every filegroup.
+func checkFilegroupOutputs(state *core.BuildState, target *core.BuildTarget) error {
+	if len(target.Hashes) > 0 || state.NeedHashesOnly {
+		_, err := calculateAndCheckRuleHash(state, target)
+		return err
+	}
+	if !target.IsBinary {
+		return nil
+	}
+	for _, output := range target.FullOutputs(state.Graph) {
+		// If the output is a directory, apply the output mode to the files within it instead of the directory.
+		if err := fs.Walk(output, func(path string, isDir bool) error {
+			if isDir {
+				return nil
+			}
+			return os.Chmod(path, target.OutMode())
+		}); err != nil {
+			return fmt.Errorf("failed to mark rule output as binary: %w", err)
+		}
+	}
+	return nil
 }
 
 // copyFilegroupHashes copies the hashes of the inputs of this filegroup to their outputs.
