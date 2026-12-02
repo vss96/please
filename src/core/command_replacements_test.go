@@ -378,3 +378,40 @@ func TestTestCommand(t *testing.T) {
 		assert.Equal(t, "./target1.py --foo --bar", cmd)
 	})
 }
+
+func TestReplaceSequencesNoSequences(t *testing.T) {
+	target := makeTarget2("//path/to:target_nosequence", "", nil)
+	for _, cmd := range []string{
+		"",
+		"echo hello > $OUT",
+		"echo $SRCS ${OUTS} $(echo x) $(locationx y)",
+		"multi\nline\ncommand with \\$OUT",
+	} {
+		replaced, err := ReplaceSequences(state, target, cmd)
+		assert.NoError(t, err)
+		if cmd == "multi\nline\ncommand with \\$OUT" {
+			// Escaped dollars must still be unescaped.
+			assert.Equal(t, "multi\nline\ncommand with $OUT", replaced)
+		} else {
+			assert.Equal(t, cmd, replaced)
+		}
+	}
+}
+
+func TestReplaceSequencesMultipleKinds(t *testing.T) {
+	// Make sure each kind of sequence is still replaced when they're all mixed together.
+	target2 := makeTarget2("//path/to:target2_multi", "", nil)
+	target2.IsBinary = true
+	target1 := makeTarget2("//path/to:target1_multi", "$(location :target2_multi) $(locations :target2_multi) $(exe :target2_multi) $(out_location :target2_multi) $(out_locations :target2_multi) $(out_exe :target2_multi) $(dir :target2_multi) $(out_dir :target2_multi) $(hash :target2_multi)", target2)
+	expected := "path/to/target2_multi.py path/to/target2_multi.py path/to/target2_multi.py plz-out/bin/path/to/target2_multi.py plz-out/bin/path/to/target2_multi.py plz-out/bin/path/to/target2_multi.py path/to plz-out/bin/path/to " + testHash
+	assert.Equal(t, expected, replaceSequences(state, target1))
+}
+
+func TestWorkerCommandAndArgsNoSequences(t *testing.T) {
+	target := makeTarget2("//path/to:target_noworker", "echo $(location :target_noworker) worker", nil)
+	worker, remoteArgs, localCmd, err := WorkerCommandAndArgs(state, target)
+	assert.NoError(t, err)
+	assert.Equal(t, "", worker)
+	assert.Equal(t, "", remoteArgs)
+	assert.Equal(t, "echo path/to/target_noworker.py worker", localCmd)
+}

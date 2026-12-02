@@ -75,6 +75,24 @@ var outDirReplacement = deferredregex.DeferredRegex{Re: `\$\(out_dir ([^\)]+)\)`
 var hashReplacement = deferredregex.DeferredRegex{Re: `\$\(hash ([^\)]+)\)`}
 var workerReplacement = deferredregex.DeferredRegex{Re: `^(.*)\$\(worker ([^\)]+)\) *([^&]*)(?: *&& *(.*))?$`}
 
+// sequenceReplacements are the sequences that replaceSequencesInternal replaces, in the order it does so.
+// prefix is the literal prefix of each regex; the sequence's argument follows it.
+var sequenceReplacements = []struct {
+	re                                       *deferredregex.DeferredRegex
+	prefix                                   string
+	runnable, multiple, dir, outPrefix, hash bool
+}{
+	{re: &locationReplacement, prefix: "$(location "},
+	{re: &locationsReplacement, prefix: "$(locations ", multiple: true},
+	{re: &exeReplacement, prefix: "$(exe ", runnable: true},
+	{re: &outReplacement, prefix: "$(out_location ", outPrefix: true},
+	{re: &outsReplacement, prefix: "$(out_locations ", multiple: true, outPrefix: true},
+	{re: &outExeReplacement, prefix: "$(out_exe ", runnable: true, outPrefix: true},
+	{re: &dirReplacement, prefix: "$(dir ", multiple: true, dir: true},
+	{re: &outDirReplacement, prefix: "$(out_dir ", multiple: true, dir: true, outPrefix: true},
+	{re: &hashReplacement, prefix: "$(hash ", multiple: true, dir: true, hash: true},
+}
+
 // ReplaceSequences replaces escape sequences in the given string.
 func ReplaceSequences(state *BuildState, target *BuildTarget, command string) (string, error) {
 	return replaceSequencesInternal(state, target, command, false)
@@ -125,6 +143,11 @@ func WorkerCommandAndArgs(state *BuildState, target *BuildTarget) (string, strin
 }
 
 func workerAndArgs(state *BuildState, target *BuildTarget, command string) (string, string, string, error) {
+	if !strings.Contains(command, "$(worker ") {
+		// Fast path: the regex below can't match, and it's relatively expensive to run since it has no literal prefix.
+		cmd, err := ReplaceSequences(state, target, command)
+		return "", "", cmd, err
+	}
 	match := workerReplacement.FindStringSubmatch(command)
 	if match == nil {
 		cmd, err := ReplaceSequences(state, target, command)
@@ -148,33 +171,21 @@ func replaceSequencesInternal(state *BuildState, target *BuildTarget, command st
 			log.Debug(string(debug.Stack()))
 		}
 	}()
-	cmd = locationReplacement.ReplaceAllStringFunc(command, func(in string) string {
-		return replaceSequence(state, target, in[11:len(in)-1], false, false, false, false, false, test)
-	})
-	cmd = locationsReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[12:len(in)-1], false, true, false, false, false, test)
-	})
-	cmd = exeReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[6:len(in)-1], true, false, false, false, false, test)
-	})
-	cmd = outReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[15:len(in)-1], false, false, false, true, false, test)
-	})
-	cmd = outsReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[16:len(in)-1], false, true, false, true, false, test)
-	})
-	cmd = outExeReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[10:len(in)-1], true, false, false, true, false, test)
-	})
-	cmd = dirReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[6:len(in)-1], false, true, true, false, false, test)
-	})
-	cmd = outDirReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[10:len(in)-1], false, true, true, true, false, test)
-	})
-	cmd = hashReplacement.ReplaceAllStringFunc(cmd, func(in string) string {
-		return replaceSequence(state, target, in[7:len(in)-1], false, true, true, false, true, test)
-	})
+	cmd = command
+	// All the sequences below start with $( so if that's not present there's nothing to replace.
+	// This is very common (e.g. for text_file contents) and saves a lot of copying.
+	if strings.Contains(cmd, "$(") {
+		for _, r := range sequenceReplacements {
+			// Each regex requires its literal prefix to be present; checking that first is much
+			// cheaper than ReplaceAllStringFunc, which always copies its input.
+			if !strings.Contains(cmd, r.prefix) {
+				continue
+			}
+			cmd = r.re.ReplaceAllStringFunc(cmd, func(in string) string {
+				return replaceSequence(state, target, in[len(r.prefix):len(in)-1], r.runnable, r.multiple, r.dir, r.outPrefix, r.hash, test)
+			})
+		}
+	}
 	if state.Config.Bazel.Compatibility {
 		// Bazel allows several obscure Make-style variable expansions.
 		// Our replacement here is not very principled but should work better than not doing it at all.
@@ -264,12 +275,20 @@ func replaceSequenceLabel(state *BuildState, target *BuildTarget, label BuildLab
 }
 
 func checkAndReplaceSequence(state *BuildState, target, dep *BuildTarget, ep, in string, runnable, multiple, dir, outPrefix, hash, test, allOutputs, tool bool) string {
-	if allOutputs && !multiple && len(dep.Outputs(state.Graph)) > 1 && ep == "" {
+	// Outputs() allocates (and for filegroups, does a fair bit of work) so compute it at most once.
+	var depOutputs []string
+	outputs := func() []string {
+		if depOutputs == nil {
+			depOutputs = dep.Outputs(state.Graph)
+		}
+		return depOutputs
+	}
+	if allOutputs && !multiple && len(outputs()) > 1 && ep == "" {
 		// Label must have only one output.
 		panic(fmt.Sprintf("Rule %s can't use %s; %s has multiple outputs.", target.Label, in, dep.Label))
 	} else if runnable && !dep.IsBinary {
 		panic(fmt.Sprintf("Rule %s can't $(exe %s), it's not executable", target.Label, dep.Label))
-	} else if runnable && len(dep.Outputs(state.Graph)) == 0 {
+	} else if runnable && len(outputs()) == 0 {
 		panic(fmt.Sprintf("Rule %s is tagged as binary but produces no output.", dep.Label))
 	} else if test && tool {
 		panic(fmt.Sprintf("Rule %s uses %s in its test command, but tools are not accessible at test time", target, dep))
@@ -283,7 +302,7 @@ func checkAndReplaceSequence(state *BuildState, target, dep *BuildTarget, ep, in
 	}
 	var outputBuilder strings.Builder
 	if ep == "" {
-		for _, out := range dep.Outputs(state.Graph) {
+		for _, out := range outputs() {
 			if allOutputs || out == in {
 				if tool && !state.WillRunRemotely(target) {
 					abs, err := filepath.Abs(handleDir(dep.OutDir(), out, dir))

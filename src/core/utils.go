@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thought-machine/please/src/fs"
 )
@@ -533,17 +534,30 @@ func CollapseHash(key []byte) []byte {
 // LookPath does roughly the same as exec.LookPath, i.e. looks for the named file on the path.
 // The main difference is that it looks based on our config which isn't necessarily the same
 // as the external environment variable.
+// Successful lookups are memoised (keyed on both the filename and the paths) since this is called for
+// every system source of every target that is built, and each lookup can stat many directories.
 func LookPath(filename string, paths []string) (string, error) {
+	key := lookPathKey{filename: filename, paths: strings.Join(paths, ":")}
+	if p, ok := lookPathCache.Load(key); ok {
+		return p.(string), nil
+	}
 	for _, p := range paths {
 		for _, p2 := range strings.Split(p, ":") {
 			p3 := filepath.Join(p2, filename)
 			if _, err := os.Stat(p3); err == nil {
+				lookPathCache.Store(key, p3)
 				return p3, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("%s not found in path %s", filename, strings.Join(paths, ":"))
+	return "", fmt.Errorf("%s not found in path %s", filename, key.paths)
 }
+
+type lookPathKey struct {
+	filename, paths string
+}
+
+var lookPathCache sync.Map
 
 // LookBuildPath is like LookPath but takes the config's build path into account.
 func LookBuildPath(filename string, config *Configuration) (string, error) {

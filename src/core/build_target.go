@@ -731,6 +731,10 @@ func (target *BuildTarget) RuntimeAndDataDependencies() iter.Seq[BuildLabel] {
 // Require/provide relationships between pairs of targets are resolved as they are with build-time dependencies.
 func (target *BuildTarget) IterAllRuntimeDependencies(graph *BuildGraph) iter.Seq[BuildLabel] {
 	return func(yield func(BuildLabel) bool) {
+		if len(target.runtimeDependencies) == 0 && len(target.Data) == 0 && target.NamedData == nil && target.Debug == nil &&
+			!target.RuntimeDependenciesFromSources && !target.RuntimeDependenciesFromDependencies {
+			return // Nothing to yield; avoid allocating anything (this is very commonly the case)
+		}
 		done := map[BuildLabel]bool{}
 		var push func(*BuildTarget) bool
 		push = func(t *BuildTarget) bool {
@@ -905,6 +909,9 @@ func (target *BuildTarget) Outputs(graph *BuildGraph) []string {
 		// Must really copy the slice before sorting it ([:] is too shallow)
 		ret = make([]string, len(target.outputs))
 		copy(ret, target.outputs)
+		if target.namedOutputs == nil {
+			return ret // target.outputs is always kept sorted by AddOutput
+		}
 	}
 	if target.namedOutputs != nil {
 		for _, outputs := range target.namedOutputs {
@@ -1064,11 +1071,14 @@ func (target *BuildTarget) CheckTargetOwnsBuildOutputs(state *BuildState) error 
 		return nil
 	}
 
+	buildFileNames := state.Config.Parse.BuildFileName
+	targetPackage := target.Label.PackageName
 	for _, output := range target.Outputs(state.Graph) {
-		targetPackage := target.Label.PackageName
 		out := filepath.Join(targetPackage, output)
 
-		if fs.IsPackage(state.Config.Parse.BuildFileName, out) {
+		// Outputs usually don't exist in the source tree at all, so check that first; it's one
+		// syscall rather than one per build file name.
+		if isPackageIfExists(buildFileNames, out) {
 			return fmt.Errorf("trying to output file %s, but that directory is another package", out)
 		}
 
@@ -1077,12 +1087,40 @@ func (target *BuildTarget) CheckTargetOwnsBuildOutputs(state *BuildState) error 
 			continue
 		}
 
-		pkg := FindOwningPackage(state, out)
-		if targetPackage != pkg.PackageName {
-			return fmt.Errorf("trying to output file %s, but that directory belongs to another package (%s)", out, pkg.PackageName)
+		if pkg := findOwningPackageOfPossiblyMissingFile(buildFileNames, out); targetPackage != pkg {
+			return fmt.Errorf("trying to output file %s, but that directory belongs to another package (%s)", out, pkg)
 		}
 	}
 	return nil
+}
+
+// isPackageIfExists is equivalent to fs.IsPackage, but when there are multiple build file names it
+// first checks that the directory exists, which is cheaper for paths that are usually absent.
+// It's equivalent because dir/BUILD can only exist if dir resolves to a directory.
+func isPackageIfExists(buildFileNames []string, dir string) bool {
+	if len(buildFileNames) > 1 && !fs.IsDirectory(dir) {
+		return false
+	}
+	return fs.IsPackage(buildFileNames, dir)
+}
+
+// findOwningPackageOfPossiblyMissingFile returns the same package name as FindOwningPackage, but
+// skips build file lookups in directories that don't exist (as is common for outputs).
+func findOwningPackageOfPossiblyMissingFile(buildFileNames []string, file string) string {
+	checkExists := len(buildFileNames) > 1
+	for f := filepath.Dir(file); f != "."; f = filepath.Dir(f) {
+		if checkExists {
+			if !fs.IsDirectory(f) {
+				continue
+			}
+			// All ancestors of an existing directory must also exist.
+			checkExists = false
+		}
+		if fs.IsPackage(buildFileNames, f) {
+			return f
+		}
+	}
+	return ""
 }
 
 // CheckTargetOwnsBuildInputs checks that any file inputs to this rule belong to this package.
@@ -1113,9 +1151,12 @@ func (target *BuildTarget) checkTargetOwnsBuildInput(state *BuildState, input Bu
 }
 
 func (target *BuildTarget) checkTargetOwnsFileAndSubDirectories(state *BuildState, file string) error {
-	pkg := FindOwningPackage(state, file)
-	if target.Label.PackageName != pkg.PackageName {
-		return fmt.Errorf("package %s is trying to use file %s, but that belongs to another package (%s)", target.Label.PackageName, file, pkg.PackageName)
+	// Files directly in this target's package directory are owned by it (the package directory
+	// contains a build file by definition), so there's no need to walk up the filesystem looking.
+	if filepath.Dir(file) != target.Label.PackageName {
+		if pkg := FindOwningPackage(state, file); target.Label.PackageName != pkg.PackageName {
+			return fmt.Errorf("package %s is trying to use file %s, but that belongs to another package (%s)", target.Label.PackageName, file, pkg.PackageName)
+		}
 	}
 
 	if fs.IsDirectory(file) {
@@ -1686,9 +1727,15 @@ func (target *BuildTarget) allLocalSourcePaths(full buildPathsFunc) []string {
 
 // HasSource returns true if this target has the given file as a source (named or not, or data).
 func (target *BuildTarget) HasSource(source string) bool {
-	for _, src := range append(target.AllSources(), target.AllData()...) {
+	// N.B. Don't append these together; AllSources can return target.Sources itself and appending
+	//      to it could overwrite its spare capacity.
+	return hasSource(target.AllSources(), source) || hasSource(target.AllData(), source)
+}
+
+func hasSource(srcs []BuildInput, source string) bool {
+	for _, src := range srcs {
 		// Check for both the source matching and a prefix match indicating it's a directory with the file within.
-		if s := src.String(); s == source || strings.HasPrefix(source, s+"/") {
+		if s := src.String(); s == source || (strings.HasPrefix(source, s) && len(source) > len(s) && source[len(s)] == '/') {
 			return true
 		}
 	}
